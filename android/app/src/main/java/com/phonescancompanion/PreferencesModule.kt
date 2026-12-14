@@ -1,4 +1,4 @@
-package com.barcodeusbreader
+package com.phonescancompanion
 
 import android.content.Context
 import com.facebook.react.bridge.Promise

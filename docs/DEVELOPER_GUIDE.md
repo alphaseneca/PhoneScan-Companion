@@ -173,7 +173,7 @@ Host `AndroidManifest` must declare USB host and a device filter that includes P
 | Home (`ScannerScreen`) | Live scan, connection, commands, link to Activity, firmware at bottom |
 | Activity | Minimal device log + scan history |
 
-On a new scan, Home scrolls to the top so status and the latest barcode stay in view. After a successful flash, the selected firmware file is cleared so the same image is not applied twice by mistake.
+On a new scan, Home scrolls to the top so status and the latest barcode stay in view. Brand-new/blank CH55x chips (`0x4348:0x55E0`) appear directly in the device list as ISP bootloaders and switch the button to **Flash firmware** (`enterBootloader: false`). After a successful flash, the selected firmware file is kept for the session, auto-connect is suppressed for the rebooted device, and the flash button stays locked until the flashed device is unplugged and a new scanner or CH55x bootloader connects so the same image is not applied twice by mistake.
 
 ### Plug / unplug
 

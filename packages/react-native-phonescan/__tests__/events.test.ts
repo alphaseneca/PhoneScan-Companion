@@ -13,5 +13,6 @@ describe('bridge event name contracts', () => {
 
   it('keeps firmware progress event name stable', () => {
     expect(FIRMWARE_FLASH_EVENTS.progress).toBe('FirmwareFlash:onProgress');
+    expect(FIRMWARE_FLASH_EVENTS.devicesChanged).toBe('FirmwareFlash:onDevicesChanged');
   });
 });

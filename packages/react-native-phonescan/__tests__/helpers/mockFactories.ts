@@ -47,6 +47,7 @@ export function createMockFirmwareFlash(
       chipId: [1, 2, 3, 4],
     })),
     onProgress: jest.fn(() => jest.fn()),
+    onDevicesChanged: jest.fn(() => jest.fn()),
     ...overrides,
   } as jest.Mocked<FirmwareFlashRepository>;
 }

@@ -1,4 +1,4 @@
-package com.barcodeusbreader
+package com.phonescancompanion
 
 import com.facebook.react.ReactPackage
 import com.facebook.react.bridge.NativeModule

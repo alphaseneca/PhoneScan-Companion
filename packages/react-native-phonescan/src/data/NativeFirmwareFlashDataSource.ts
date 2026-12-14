@@ -104,4 +104,18 @@ export class NativeFirmwareFlashDataSource {
     );
     return () => subscription.remove();
   }
+
+  onDevicesChanged(
+    listener: (reason: 'attached' | 'detached', deviceId: number) => void,
+  ): () => void {
+    if (!this.isFlashAvailable()) {
+      return () => undefined;
+    }
+    const subscription = this.getEmitter().addListener(
+      FIRMWARE_FLASH_EVENTS.devicesChanged,
+      (payload: {reason: 'attached' | 'detached'; deviceId: number}) =>
+        listener(payload.reason, payload.deviceId),
+    );
+    return () => subscription.remove();
+  }
 }

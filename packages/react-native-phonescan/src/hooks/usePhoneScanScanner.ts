@@ -10,6 +10,7 @@ import {
   type PhoneScanStatus,
 } from '../domain/entities/PhoneScan';
 import type {
+  BootloaderDeviceInfo,
   FirmwareFilePayload,
   FlashProgressPayload,
 } from '../domain/entities/FirmwareTypes';
@@ -17,6 +18,7 @@ import type {UsbDeviceInfo} from '../domain/entities/UsbSerialTypes';
 
 type ScannerStatus = 'idle' | 'connecting' | 'connected' | 'error';
 type FlashStatus = 'idle' | 'picking' | 'flashing' | 'success' | 'error';
+type PostFlashStage = 'ready' | 'awaiting_unplug' | 'awaiting_connect';
 
 interface ThroughputSample {
   timestamp: number;
@@ -30,6 +32,7 @@ export interface RefreshDevicesOptions {
 
 export interface UsePhoneScanScannerState {
   devices: UsbDeviceInfo[];
+  bootloaderDevices: BootloaderDeviceInfo[];
   selectedDeviceId: number | null;
   baudRate: number;
   status: ScannerStatus;
@@ -47,6 +50,7 @@ export interface UsePhoneScanScannerState {
   flashStatus: FlashStatus;
   flashProgress: FlashProgressPayload | null;
   flashMessage: string | null;
+  flashNeedsReconnect: boolean;
 }
 
 export interface UsePhoneScanScannerActions {
@@ -118,6 +122,9 @@ export function usePhoneScanScanner(
   const autoConnectPollMs =
     options.autoConnectPollMs ?? DEFAULT_AUTO_CONNECT_POLL_MS;
   const [devices, setDevices] = useState<UsbDeviceInfo[]>([]);
+  const [bootloaderDevices, setBootloaderDevices] = useState<
+    BootloaderDeviceInfo[]
+  >([]);
   const [selectedDeviceId, setSelectedDeviceId] = useState<number | null>(null);
   const [baudRate, setBaudRate] = useState(DEFAULT_BAUD_RATE);
   const [status, setStatus] = useState<ScannerStatus>('idle');
@@ -138,11 +145,21 @@ export function usePhoneScanScanner(
     null,
   );
   const [flashMessage, setFlashMessage] = useState<string | null>(null);
+  const [postFlashStage, setPostFlashStage] = useState<PostFlashStage>('ready');
+  const [attachSettlePending, setAttachSettlePending] = useState(false);
+  const flashNeedsReconnect = postFlashStage !== 'ready';
 
   const throughputRef = useRef<ThroughputSample[]>([]);
   const pendingHistoryRef = useRef<ScanResult[]>([]);
   const historyFlushRafRef = useRef<number | null>(null);
   const flashingRef = useRef(false);
+  const postFlashStageRef = useRef<PostFlashStage>('ready');
+  const postFlashRebootDeviceIdRef = useRef<number | null>(null);
+  const flashedAtRef = useRef(0);
+  const devicesRef = useRef<UsbDeviceInfo[]>([]);
+  const bootloaderDevicesRef = useRef<BootloaderDeviceInfo[]>([]);
+  const firmwareFileRef = useRef<FirmwareFilePayload | null>(null);
+  const attachSettleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const statusRef = useRef<ScannerStatus>('idle');
   const selectedDeviceIdRef = useRef<number | null>(null);
   /** See hook doc — suppress auto-connect for this device id until cleared. */
@@ -165,6 +182,42 @@ export function usePhoneScanScanner(
   useEffect(() => {
     selectedDeviceIdRef.current = selectedDeviceId;
   }, [selectedDeviceId]);
+
+  useEffect(() => {
+    firmwareFileRef.current = firmwareFile;
+  }, [firmwareFile]);
+
+  const updatePostFlashStage = useCallback((next: PostFlashStage) => {
+    postFlashStageRef.current = next;
+    setPostFlashStage(next);
+  }, []);
+
+  const unlockPostFlashForNextDevice = useCallback(() => {
+    updatePostFlashStage('ready');
+    setFlashProgress(null);
+    setFlashStatus('idle');
+    const currentFile = firmwareFileRef.current;
+    setFlashMessage(
+      currentFile ? `${currentFile.name} · ${currentFile.size} bytes` : null,
+    );
+  }, [updatePostFlashStage]);
+
+  const markPostFlashUnplugged = useCallback(() => {
+    if (postFlashStageRef.current !== 'awaiting_unplug') {
+      return;
+    }
+    postFlashRebootDeviceIdRef.current = null;
+    autoConnectAttemptRef.current = null;
+    updatePostFlashStage('awaiting_connect');
+    setFlashProgress(null);
+    setFlashStatus('idle');
+    const currentFile = firmwareFileRef.current;
+    setFlashMessage(
+      currentFile
+        ? `${currentFile.name} · ${currentFile.size} bytes · Connect next scanner to flash`
+        : null,
+    );
+  }, [updatePostFlashStage]);
 
   const flushHistory = useCallback(() => {
     historyFlushRafRef.current = null;
@@ -280,7 +333,32 @@ export function usePhoneScanScanner(
       }
 
       try {
-        const nextDevices = await client.listUsbDevices.execute();
+        const canQueryBootloaders =
+          typeof client.firmwareFlashRepository.isFlashAvailable === 'function' &&
+          client.firmwareFlashRepository.isFlashAvailable() &&
+          typeof client.firmwareFlashRepository.listBootloaderDevices === 'function';
+
+        const [nextDevices, nextBootloaders] = await Promise.all([
+          client.listUsbDevices.execute(),
+          canQueryBootloaders
+            ? client.firmwareFlashRepository
+                .listBootloaderDevices()
+                .catch(() => [])
+            : Promise.resolve([] as BootloaderDeviceInfo[]),
+        ]);
+
+        bootloaderDevicesRef.current = nextBootloaders;
+        setBootloaderDevices(previous =>
+          sameDeviceList(previous, nextBootloaders) ? previous : nextBootloaders,
+        );
+        if (
+          postFlashStageRef.current === 'awaiting_connect' &&
+          nextBootloaders.length > 0 &&
+          !flashingRef.current
+        ) {
+          unlockPostFlashForNextDevice();
+        }
+
         const sorted = [...nextDevices].sort((a, b) => {
           const aPhone =
             a.isPhoneScan || isPhoneScanDevice(a.vendorId, a.productId);
@@ -289,6 +367,7 @@ export function usePhoneScanScanner(
           return Number(bPhone) - Number(aPhone);
         });
 
+        devicesRef.current = sorted;
         setDevices(previous =>
           sameDeviceList(previous, sorted) ? previous : sorted,
         );
@@ -298,13 +377,33 @@ export function usePhoneScanScanner(
           if (currentSelected != null) {
             setSelectedDeviceId(null);
           }
-          autoConnectAttemptRef.current = null;
-        } else if (
-          currentSelected == null ||
-          !sorted.some(device => device.deviceId === currentSelected)
-        ) {
-          setSelectedDeviceId(sorted[0].deviceId);
-          autoConnectAttemptRef.current = null;
+          if (
+            postFlashStageRef.current === 'awaiting_unplug' &&
+            postFlashRebootDeviceIdRef.current != null
+          ) {
+            markPostFlashUnplugged();
+          } else if (postFlashStageRef.current !== 'awaiting_unplug') {
+            autoConnectAttemptRef.current = null;
+          }
+        } else {
+          if (postFlashStageRef.current === 'awaiting_unplug') {
+            if (
+              postFlashRebootDeviceIdRef.current == null &&
+              Date.now() - flashedAtRef.current <= 3000
+            ) {
+              postFlashRebootDeviceIdRef.current = sorted[0].deviceId;
+              autoConnectAttemptRef.current = sorted[0].deviceId;
+            }
+          }
+          if (
+            currentSelected == null ||
+            !sorted.some(device => device.deviceId === currentSelected)
+          ) {
+            setSelectedDeviceId(sorted[0].deviceId);
+            if (postFlashStageRef.current !== 'awaiting_unplug') {
+              autoConnectAttemptRef.current = null;
+            }
+          }
         }
       } catch (error) {
         if (!silent) {
@@ -321,14 +420,16 @@ export function usePhoneScanScanner(
         }
       }
     },
-    [client, serialAvailable],
+    [client, markPostFlashUnplugged, serialAvailable, unlockPostFlashForNextDevice],
   );
 
   const handleSessionLost = useCallback(
     (message: string | null) => {
       connectGenerationRef.current += 1;
       connectInFlightRef.current = false;
-      autoConnectAttemptRef.current = null;
+      if (postFlashStageRef.current !== 'awaiting_unplug') {
+        autoConnectAttemptRef.current = null;
+      }
       setStatus('idle');
       setDeviceStatus(null);
       setErrorMessage(message);
@@ -365,7 +466,16 @@ export function usePhoneScanScanner(
     try {
       try {
         await attemptConnect();
-      } catch {
+      } catch (firstError) {
+        const firstMessage =
+          firstError instanceof Error ? firstError.message : '';
+        if (
+          /permission|denied|unplug|detach|DEVICE_DETACHED|DEVICE_NOT_FOUND|CONNECT_IN_PROGRESS/i.test(
+            firstMessage,
+          )
+        ) {
+          throw firstError;
+        }
         // One retry covers transient USB open races after plug-in.
         await new Promise<void>(resolve => {
           setTimeout(resolve, 350);
@@ -478,14 +588,20 @@ export function usePhoneScanScanner(
   }, []);
 
   const pickFirmware = useCallback(async () => {
-    setFlashMessage(null);
     setFlashStatus('picking');
     try {
       const file = await client.pickFirmwareFile.execute();
       if (file) {
         setFirmwareFile(file);
+        setFlashProgress(null);
         setFlashStatus('idle');
-        setFlashMessage(`${file.name} · ${file.size} bytes`);
+        setFlashMessage(
+          postFlashStageRef.current === 'awaiting_unplug'
+            ? `${file.name} · ${file.size} bytes · Unplug device & plug next scanner`
+            : postFlashStageRef.current === 'awaiting_connect'
+              ? `${file.name} · ${file.size} bytes · Connect next scanner to flash`
+              : `${file.name} · ${file.size} bytes`,
+        );
       } else {
         setFlashStatus('idle');
       }
@@ -510,6 +626,14 @@ export function usePhoneScanScanner(
       setFlashStatus('error');
       return;
     }
+    if (postFlashStageRef.current !== 'ready') {
+      setFlashMessage(
+        postFlashStageRef.current === 'awaiting_unplug'
+          ? 'Unplug the flashed device and connect the next scanner first'
+          : 'Connect a scanner before flashing again',
+      );
+      return;
+    }
 
     flashingRef.current = true;
     setFlashStatus('flashing');
@@ -517,16 +641,27 @@ export function usePhoneScanScanner(
     setFlashMessage('Entering bootloader…');
     setErrorMessage(null);
 
+    const hasBootloaderReady =
+      statusRef.current !== 'connected' &&
+      bootloaderDevicesRef.current.length > 0;
+    if (hasBootloaderReady) {
+      setFlashMessage('Opening CH55x bootloader…');
+    }
+
+    let succeeded = false;
     try {
       const result = await client.flashFirmware.execute({
         firmwareBase64: firmwareFile.base64,
-        enterBootloader: true,
+        enterBootloader: !hasBootloaderReady,
       });
-      setFirmwareFile(null);
+      succeeded = true;
+      flashedAtRef.current = Date.now();
+      postFlashRebootDeviceIdRef.current = null;
+      updatePostFlashStage('awaiting_unplug');
       setFlashProgress(null);
       setFlashStatus('success');
       setFlashMessage(
-        `Flashed ${result.bytesWritten} bytes · BL ${result.bootloaderVersion}`,
+        `Flashed ${result.bytesWritten} bytes · BL ${result.bootloaderVersion} · Unplug device & plug next scanner`,
       );
       setStatus('idle');
       setDeviceStatus(null);
@@ -539,13 +674,26 @@ export function usePhoneScanScanner(
       flashingRef.current = false;
     }
 
-    // Allow auto-connect after the device reboots as PhoneScan.
-    autoConnectAttemptRef.current = null;
+    if (!succeeded) {
+      autoConnectAttemptRef.current = null;
+    }
     await new Promise<void>(resolve => {
       setTimeout(resolve, 800);
     });
     await refreshDevices({silent: true}).catch(() => undefined);
-  }, [client, firmwareFile, refreshDevices]);
+  }, [client, firmwareFile, refreshDevices, updatePostFlashStage]);
+
+  // Re-enable firmware flashing once the flashed device is unplugged and a scanner connects.
+  useEffect(() => {
+    if (
+      postFlashStage !== 'awaiting_connect' ||
+      flashingRef.current ||
+      status !== 'connected'
+    ) {
+      return;
+    }
+    unlockPostFlashForNextDevice();
+  }, [firmwareFile, postFlashStage, status, unlockPostFlashForNextDevice]);
 
   // Silent discovery on mount (spinner reserved for manual Refresh).
   useEffect(() => {
@@ -554,9 +702,9 @@ export function usePhoneScanScanner(
     }
   }, [refreshDevices, serialAvailable]);
 
-  // Enabling auto-connect clears the latch so a fresh attempt can run.
+  // Enabling auto-connect clears the latch when not waiting for post-flash unplug.
   useEffect(() => {
-    if (autoConnect) {
+    if (autoConnect && postFlashStageRef.current !== 'awaiting_unplug') {
       autoConnectAttemptRef.current = null;
     }
   }, [autoConnect]);
@@ -586,21 +734,41 @@ export function usePhoneScanScanner(
 
   // Connect when a preferred device appears and the latch allows it.
   useEffect(() => {
-    if (!autoConnect || !serialAvailable || flashingRef.current) {
+    if (
+      !autoConnect ||
+      !serialAvailable ||
+      flashingRef.current ||
+      attachSettlePending ||
+      postFlashStage === 'awaiting_unplug'
+    ) {
       return;
     }
     if (status !== 'idle' || connectInFlightRef.current) {
       return;
     }
-    if (selectedDeviceId == null) {
-      autoConnectAttemptRef.current = null;
+    if (
+      selectedDeviceId == null ||
+      !devices.some(device => device.deviceId === selectedDeviceId)
+    ) {
+      if (postFlashStageRef.current !== 'awaiting_unplug') {
+        autoConnectAttemptRef.current = null;
+      }
       return;
     }
     if (autoConnectAttemptRef.current === selectedDeviceId) {
       return;
     }
     connect().catch(() => undefined);
-  }, [autoConnect, connect, selectedDeviceId, serialAvailable, status, devices]);
+  }, [
+    attachSettlePending,
+    autoConnect,
+    connect,
+    postFlashStage,
+    selectedDeviceId,
+    serialAvailable,
+    status,
+    devices,
+  ]);
 
   useEffect(() => {
     if (!serialAvailable) {
@@ -660,22 +828,66 @@ export function usePhoneScanScanner(
     });
 
     const unsubscribeDevicesChanged =
-      client.usbSerialRepository.onDevicesChanged((reason, _deviceId) => {
+      client.usbSerialRepository.onDevicesChanged((reason, deviceId) => {
+        if (flashingRef.current) {
+          return;
+        }
         if (reason === 'detached') {
-          autoConnectAttemptRef.current = null;
-          if (
-            statusRef.current === 'connecting' ||
-            statusRef.current === 'connected'
-          ) {
-            // Connected path also emits onConnectionState/onError; avoid double work.
-            refreshDevices({silent: true}).catch(() => undefined);
-            return;
+          const wasRebootedDevice =
+            postFlashRebootDeviceIdRef.current != null &&
+            postFlashRebootDeviceIdRef.current === deviceId;
+          const wasKnownSerial = devicesRef.current.some(
+            d => d.deviceId === deviceId,
+          );
+          devicesRef.current = devicesRef.current.filter(
+            d => d.deviceId !== deviceId,
+          );
+          setDevices(previous => {
+            const next = previous.filter(d => d.deviceId !== deviceId);
+            return next.length === previous.length ? previous : next;
+          });
+          if (selectedDeviceIdRef.current === deviceId) {
+            setSelectedDeviceId(null);
           }
-          setErrorMessage(null);
+          if (
+            postFlashStageRef.current === 'awaiting_unplug' &&
+            (wasRebootedDevice || wasKnownSerial)
+          ) {
+            markPostFlashUnplugged();
+          } else if (
+            postFlashStageRef.current !== 'awaiting_unplug' &&
+            autoConnectAttemptRef.current === deviceId
+          ) {
+            autoConnectAttemptRef.current = null;
+          }
+          refreshDevices({silent: true}).catch(() => undefined);
+          return;
         }
         if (reason === 'attached') {
-          autoConnectAttemptRef.current = null;
           setErrorMessage(null);
+          if (postFlashStageRef.current === 'awaiting_unplug') {
+            if (postFlashRebootDeviceIdRef.current == null) {
+              if (Date.now() - flashedAtRef.current <= 3000) {
+                postFlashRebootDeviceIdRef.current = deviceId;
+                autoConnectAttemptRef.current = deviceId;
+              } else {
+                markPostFlashUnplugged();
+              }
+            }
+          } else {
+            autoConnectAttemptRef.current = null;
+          }
+
+          if (autoConnect && postFlashStageRef.current !== 'awaiting_unplug') {
+            if (attachSettleTimerRef.current != null) {
+              clearTimeout(attachSettleTimerRef.current);
+            }
+            setAttachSettlePending(true);
+            attachSettleTimerRef.current = setTimeout(() => {
+              attachSettleTimerRef.current = null;
+              setAttachSettlePending(false);
+            }, 500);
+          }
         }
         refreshDevices({silent: true}).catch(() => undefined);
       });
@@ -686,6 +898,29 @@ export function usePhoneScanScanner(
         setFlashMessage(progress.message);
       });
 
+    const unsubscribeBootloaderDevices =
+      typeof client.firmwareFlashRepository.onDevicesChanged === 'function'
+        ? client.firmwareFlashRepository.onDevicesChanged((reason, deviceId) => {
+            if (flashingRef.current) {
+              return;
+            }
+            if (
+              reason === 'detached' &&
+              postFlashStageRef.current === 'awaiting_unplug' &&
+              bootloaderDevicesRef.current.some(d => d.deviceId === deviceId)
+            ) {
+              markPostFlashUnplugged();
+            }
+            if (
+              reason === 'attached' &&
+              postFlashStageRef.current === 'awaiting_connect'
+            ) {
+              unlockPostFlashForNextDevice();
+            }
+            refreshDevices({silent: true}).catch(() => undefined);
+          })
+        : () => undefined;
+
     return () => {
       unsubscribeScan();
       unsubscribeLine();
@@ -694,24 +929,32 @@ export function usePhoneScanScanner(
       unsubscribeError();
       unsubscribeDevicesChanged();
       unsubscribeFlash();
+      unsubscribeBootloaderDevices();
       if (historyFlushRafRef.current != null) {
         cancelAnimationFrame(historyFlushRafRef.current);
       }
       if (throughputFlushTimerRef.current != null) {
         clearTimeout(throughputFlushTimerRef.current);
       }
+      if (attachSettleTimerRef.current != null) {
+        clearTimeout(attachSettleTimerRef.current);
+      }
     };
   }, [
     appendSerialLog,
+    autoConnect,
     client,
     handleSessionLost,
+    markPostFlashUnplugged,
     recordScan,
     refreshDevices,
     serialAvailable,
+    unlockPostFlashForNextDevice,
   ]);
 
   return {
     devices,
+    bootloaderDevices,
     selectedDeviceId,
     baudRate,
     status,
@@ -729,6 +972,7 @@ export function usePhoneScanScanner(
     flashStatus,
     flashProgress,
     flashMessage,
+    flashNeedsReconnect,
     refreshDevices,
     selectDevice: setSelectedDeviceId,
     setBaudRate,

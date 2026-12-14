@@ -15,6 +15,7 @@ import android.os.Looper
 import android.util.Base64
 import android.util.Log
 import com.facebook.react.bridge.ActivityEventListener
+import com.facebook.react.bridge.LifecycleEventListener
 import com.facebook.react.bridge.Arguments
 import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
@@ -36,16 +37,17 @@ import java.util.concurrent.atomic.AtomicBoolean
  * 3. [flashFirmware] with raw .bin bytes or parsed Intel HEX image
  */
 class FirmwareFlashModule(private val reactContext: ReactApplicationContext) :
-  ReactContextBaseJavaModule(reactContext), ActivityEventListener {
+  ReactContextBaseJavaModule(reactContext), ActivityEventListener, LifecycleEventListener {
 
   companion object {
     const val NAME = "FirmwareFlashModule"
     private const val TAG = "FirmwareFlash"
     private const val ACTION_USB_PERMISSION = "com.phonescan.reactnative.FLASH_USB_PERMISSION"
     private const val EVENT_PROGRESS = "FirmwareFlash:onProgress"
+    private const val EVENT_DEVICES_CHANGED = "FirmwareFlash:onDevicesChanged"
     private const val PICK_FIRMWARE_REQUEST = 0xF155
     private const val PERMISSION_TIMEOUT_MS = 30_000L
-    private const val POLL_INTERVAL_MS = 200L
+    private const val POLL_INTERVAL_MS = 100L
     private const val MAX_HEX_IMAGE = Ch55xBootloaderProgrammer.MAX_FIRMWARE_BYTES
   }
 
@@ -58,7 +60,8 @@ class FirmwareFlashModule(private val reactContext: ReactApplicationContext) :
 
   private val isFlashing = AtomicBoolean(false)
 
-  private var permissionPromise: Promise? = null
+  private val permissionLock = Any()
+  private val permissionPromises = mutableListOf<Promise>()
   private var permissionDeviceId: Int? = null
   private var permissionTimeoutRunnable: Runnable? = null
   private var pickPromise: Promise? = null
@@ -71,20 +74,9 @@ class FirmwareFlashModule(private val reactContext: ReactApplicationContext) :
         }
         val device = readUsbDeviceExtra(intent)
         val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
-        val expectedId = permissionDeviceId
-        val promise = permissionPromise
-        cancelPermissionTimeout()
-        if (promise == null) {
-          return
-        }
+        val expectedId = synchronized(permissionLock) { permissionDeviceId }
         if (device != null && expectedId != null && device.deviceId == expectedId) {
-          permissionPromise = null
-          permissionDeviceId = null
-          try {
-            promise.resolve(granted)
-          } catch (error: Exception) {
-            Log.w(TAG, "Permission promise already settled", error)
-          }
+          settlePermission(granted)
         }
       }
     }
@@ -96,15 +88,34 @@ class FirmwareFlashModule(private val reactContext: ReactApplicationContext) :
           return
         }
         val device = readUsbDeviceExtra(intent) ?: return
-        if (permissionDeviceId != null && permissionDeviceId == device.deviceId) {
+        val expectedId = synchronized(permissionLock) { permissionDeviceId }
+        if (expectedId != null && expectedId == device.deviceId) {
           Log.i(TAG, "Bootloader device detached during permission: ${device.deviceId}")
           settlePermissionDetached()
+        }
+        if (Ch55xBootloaderProgrammer.isBootloaderDevice(device)) {
+          emitDevicesChanged("detached", device.deviceId)
+        }
+      }
+    }
+
+  private val usbAttachReceiver =
+    object : BroadcastReceiver() {
+      override fun onReceive(context: Context?, intent: Intent?) {
+        if (intent?.action != UsbManager.ACTION_USB_DEVICE_ATTACHED) {
+          return
+        }
+        val device = readUsbDeviceExtra(intent) ?: return
+        if (Ch55xBootloaderProgrammer.isBootloaderDevice(device)) {
+          Log.i(TAG, "CH55x bootloader attached: ${device.deviceId}")
+          emitDevicesChanged("attached", device.deviceId)
         }
       }
     }
 
   init {
     reactContext.addActivityEventListener(this)
+    reactContext.addLifecycleEventListener(this)
     registerPermissionReceiver()
   }
 
@@ -115,6 +126,7 @@ class FirmwareFlashModule(private val reactContext: ReactApplicationContext) :
       settlePermission(false)
       settlePick(null)
       unregisterPermissionReceiver()
+      reactContext.removeLifecycleEventListener(this)
       reactContext.removeActivityEventListener(this)
     } catch (error: Exception) {
       Log.w(TAG, "invalidate cleanup failed", error)
@@ -152,11 +164,21 @@ class FirmwareFlashModule(private val reactContext: ReactApplicationContext) :
         promise.resolve(true)
         return
       }
-      if (permissionPromise != null) {
-        settlePermission(false)
+      var stalePromises: List<Promise> = emptyList()
+      synchronized(permissionLock) {
+        if (permissionDeviceId == deviceId && permissionPromises.isNotEmpty()) {
+          permissionPromises.add(promise)
+          return
+        }
+        if (permissionPromises.isNotEmpty()) {
+          stalePromises = permissionPromises.toList()
+          permissionPromises.clear()
+        }
+        permissionDeviceId = deviceId
+        permissionPromises.add(promise)
       }
-      permissionPromise = promise
-      permissionDeviceId = deviceId
+      resolvePromises(stalePromises, false)
+
       val flags =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
           PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
@@ -168,10 +190,22 @@ class FirmwareFlashModule(private val reactContext: ReactApplicationContext) :
       schedulePermissionTimeout()
       usbManager.requestPermission(device, pendingIntent)
     } catch (error: Exception) {
-      cancelPermissionTimeout()
-      permissionPromise = null
-      permissionDeviceId = null
-      promise.reject("REQUEST_PERMISSION_FAILED", error.message, error)
+      val failedPromises =
+        synchronized(permissionLock) {
+          cancelPermissionTimeout()
+          permissionDeviceId = null
+          permissionPromises.toList().also { permissionPromises.clear() }
+        }
+      for (pending in failedPromises) {
+        try {
+          pending.reject("REQUEST_PERMISSION_FAILED", error.message, error)
+        } catch (_: Exception) {
+          // Ignore already settled promise.
+        }
+      }
+      if (failedPromises.isEmpty()) {
+        promise.reject("REQUEST_PERMISSION_FAILED", error.message, error)
+      }
     }
   }
 
@@ -184,9 +218,10 @@ class FirmwareFlashModule(private val reactContext: ReactApplicationContext) :
       val deadline = System.currentTimeMillis() + timeoutMs.coerceAtLeast(500).toLong()
       try {
         while (System.currentTimeMillis() < deadline) {
-          val devices = Ch55xBootloaderProgrammer.findBootloaderDevices(usbManager)
-          if (devices.isNotEmpty()) {
-            val device = devices.first()
+          val device =
+            Ch55xBootloaderProgrammer.findBootloaderDevices(usbManager)
+              .firstOrNull { Ch55xBootloaderProgrammer.hasVendorBulkInterface(it) }
+          if (device != null) {
             emitProgress("waiting", 1, 1, "Bootloader detected")
             promise.resolve(deviceToMap(device))
             return@execute
@@ -238,7 +273,22 @@ class FirmwareFlashModule(private val reactContext: ReactApplicationContext) :
 
         emitProgress("open", 0, 1, "Opening bootloader")
         programmer = Ch55xBootloaderProgrammer.open(usbManager, device)
-        val info = programmer.detect()
+        val info =
+          try {
+            programmer.detect()
+          } catch (firstError: Exception) {
+            Log.w(TAG, "Initial bootloader detect failed, retrying once", firstError)
+            try {
+              programmer.close()
+            } catch (_: Exception) {
+              // Ignore.
+            }
+            programmer = null
+            Thread.sleep(120)
+            val refreshed = findDevice(deviceId) ?: device
+            programmer = Ch55xBootloaderProgrammer.open(usbManager, refreshed)
+            programmer.detect()
+          }
         emitProgress(
           "detect",
           1,
@@ -354,7 +404,27 @@ class FirmwareFlashModule(private val reactContext: ReactApplicationContext) :
   }
 
   override fun onNewIntent(intent: Intent) {
-    // No-op — USB attach is handled by the host activity / serial module.
+    val device = readUsbDeviceExtra(intent) ?: return
+    val expectedId = synchronized(permissionLock) { permissionDeviceId }
+    if (expectedId != null && expectedId == device.deviceId && usbManager.hasPermission(device)) {
+      settlePermission(true)
+    }
+  }
+
+  override fun onHostResume() {
+    val expectedId = synchronized(permissionLock) { permissionDeviceId } ?: return
+    val device = findDevice(expectedId) ?: return
+    if (usbManager.hasPermission(device)) {
+      settlePermission(true)
+    }
+  }
+
+  override fun onHostPause() {
+    // No-op
+  }
+
+  override fun onHostDestroy() {
+    // No-op
   }
 
   private fun readFirmwareUri(uri: Uri): WritableMap {
@@ -525,12 +595,8 @@ class FirmwareFlashModule(private val reactContext: ReactApplicationContext) :
     permissionTimeoutRunnable = null
   }
 
-  private fun settlePermission(granted: Boolean) {
-    cancelPermissionTimeout()
-    val promise = permissionPromise
-    permissionPromise = null
-    permissionDeviceId = null
-    if (promise != null) {
+  private fun resolvePromises(promises: List<Promise>, granted: Boolean) {
+    for (promise in promises) {
       try {
         promise.resolve(granted)
       } catch (error: Exception) {
@@ -539,14 +605,29 @@ class FirmwareFlashModule(private val reactContext: ReactApplicationContext) :
     }
   }
 
+  private fun settlePermission(granted: Boolean) {
+    cancelPermissionTimeout()
+    val promises =
+      synchronized(permissionLock) {
+        permissionDeviceId = null
+        permissionPromises.toList().also { permissionPromises.clear() }
+      }
+    resolvePromises(promises, granted)
+  }
+
   private fun settlePermissionDetached() {
     cancelPermissionTimeout()
-    val promise = permissionPromise
-    permissionPromise = null
-    permissionDeviceId = null
-    if (promise != null) {
+    val promises =
+      synchronized(permissionLock) {
+        permissionDeviceId = null
+        permissionPromises.toList().also { permissionPromises.clear() }
+      }
+    for (promise in promises) {
       try {
-        promise.reject("DEVICE_DETACHED", "USB device was unplugged during permission request")
+        promise.reject(
+          "DEVICE_DETACHED",
+          "CH55x bootloader window expired before USB permission was granted. Tap Update firmware to try again.",
+        )
       } catch (error: Exception) {
         Log.w(TAG, "Permission promise already settled", error)
       }
@@ -568,6 +649,7 @@ class FirmwareFlashModule(private val reactContext: ReactApplicationContext) :
   private fun registerPermissionReceiver() {
     val permissionFilter = IntentFilter(ACTION_USB_PERMISSION)
     val detachFilter = IntentFilter(UsbManager.ACTION_USB_DEVICE_DETACHED)
+    val attachFilter = IntentFilter(UsbManager.ACTION_USB_DEVICE_ATTACHED)
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
       reactContext.registerReceiver(
         usbPermissionReceiver,
@@ -579,24 +661,28 @@ class FirmwareFlashModule(private val reactContext: ReactApplicationContext) :
         detachFilter,
         Context.RECEIVER_NOT_EXPORTED,
       )
+      reactContext.registerReceiver(
+        usbAttachReceiver,
+        attachFilter,
+        Context.RECEIVER_NOT_EXPORTED,
+      )
     } else {
       @Suppress("UnspecifiedRegisterReceiverFlag")
       reactContext.registerReceiver(usbPermissionReceiver, permissionFilter)
       @Suppress("UnspecifiedRegisterReceiverFlag")
       reactContext.registerReceiver(usbDetachReceiver, detachFilter)
+      @Suppress("UnspecifiedRegisterReceiverFlag")
+      reactContext.registerReceiver(usbAttachReceiver, attachFilter)
     }
   }
 
   private fun unregisterPermissionReceiver() {
-    try {
-      reactContext.unregisterReceiver(usbPermissionReceiver)
-    } catch (_: IllegalArgumentException) {
-      // Already unregistered.
-    }
-    try {
-      reactContext.unregisterReceiver(usbDetachReceiver)
-    } catch (_: IllegalArgumentException) {
-      // Already unregistered.
+    for (receiver in listOf(usbPermissionReceiver, usbDetachReceiver, usbAttachReceiver)) {
+      try {
+        reactContext.unregisterReceiver(receiver)
+      } catch (_: IllegalArgumentException) {
+        // Already unregistered.
+      }
     }
   }
 
@@ -606,15 +692,26 @@ class FirmwareFlashModule(private val reactContext: ReactApplicationContext) :
     payload.putInt("current", current)
     payload.putInt("total", total)
     payload.putString("message", message)
+    sendEvent(EVENT_PROGRESS, payload)
+  }
+
+  private fun emitDevicesChanged(reason: String, deviceId: Int) {
+    val payload = Arguments.createMap()
+    payload.putString("reason", reason)
+    payload.putInt("deviceId", deviceId)
+    sendEvent(EVENT_DEVICES_CHANGED, payload)
+  }
+
+  private fun sendEvent(eventName: String, payload: WritableMap) {
     try {
       if (!reactContext.hasActiveReactInstance()) {
         return
       }
       reactContext
         .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
-        .emit(EVENT_PROGRESS, payload)
+        .emit(eventName, payload)
     } catch (error: Exception) {
-      Log.w(TAG, "Failed to emit progress", error)
+      Log.w(TAG, "Failed to emit $eventName", error)
     }
   }
 

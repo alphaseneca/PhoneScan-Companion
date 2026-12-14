@@ -1,5 +1,6 @@
 export const FIRMWARE_FLASH_EVENTS = {
   progress: 'FirmwareFlash:onProgress',
+  devicesChanged: 'FirmwareFlash:onDevicesChanged',
 } as const;
 
 export type FirmwareFormat = 'bin' | 'hex-image';

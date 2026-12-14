@@ -2,8 +2,8 @@
 <resources>
     <!-- PhoneScan (VID 1209 / PID C55C) -->
     <usb-device vendor-id="4617" product-id="50524" />
-    <!-- CH55x ISP bootloader (VID 4348 / PID 55E0) — firmware update window -->
-    <usb-device vendor-id="17224" product-id="21984" />
+    <!-- CH55x ISP bootloader (4348:55E0) is intentionally omitted here so Android's
+         USB_DEVICE_ATTACHED chooser does not interrupt the ~5s flash window. -->
     <!-- FTDI -->
     <usb-device vendor-id="1027" />
     <!-- Prolific PL2303 -->

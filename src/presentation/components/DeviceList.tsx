@@ -7,10 +7,14 @@ import {
   View,
 } from 'react-native';
 
-import type {UsbDeviceInfo} from '@alphaseneca/react-native-phonescan';
+import type {
+  BootloaderDeviceInfo,
+  UsbDeviceInfo,
+} from '@alphaseneca/react-native-phonescan';
 
 interface DeviceListProps {
   devices: UsbDeviceInfo[];
+  bootloaderDevices?: BootloaderDeviceInfo[];
   selectedDeviceId: number | null;
   isRefreshing: boolean;
   /** When true, hide manual Refresh — auto-connect owns background discovery. */
@@ -21,6 +25,7 @@ interface DeviceListProps {
 
 export function DeviceList({
   devices,
+  bootloaderDevices = [],
   selectedDeviceId,
   isRefreshing,
   autoConnect = false,
@@ -47,14 +52,16 @@ export function DeviceList({
         )}
       </View>
 
-      {devices.length === 0 ? (
+      {devices.length === 0 && bootloaderDevices.length === 0 ? (
         <Text style={styles.empty}>
           {autoConnect
             ? 'No USB devices. Plug in PhoneScan.'
             : 'No USB devices. Plug in PhoneScan and refresh.'}
         </Text>
       ) : (
-        <FlatList
+        <>
+          {devices.length > 0 ? (
+            <FlatList
           data={devices}
           keyExtractor={item => String(item.deviceId)}
           scrollEnabled={false}
@@ -76,6 +83,19 @@ export function DeviceList({
             );
           }}
         />
+          ) : null}
+          {bootloaderDevices.map(bl => (
+            <View
+              key={`bl-${bl.deviceId}`}
+              style={[styles.item, styles.bootloaderItem]}>
+              <Text style={styles.itemTitle}>CH55x Bootloader (ISP)</Text>
+              <Text style={styles.itemMeta}>
+                {bl.vendorId.toString(16).toUpperCase()}:
+                {bl.productId.toString(16).toUpperCase()} · Blank / ISP mode — ready to flash
+              </Text>
+            </View>
+          ))}
+        </>
       )}
     </View>
   );
@@ -127,6 +147,10 @@ const styles = StyleSheet.create({
   itemSelected: {
     borderColor: '#0D9488',
     backgroundColor: '#F0FDFA',
+  },
+  bootloaderItem: {
+    borderColor: '#F59E0B',
+    backgroundColor: '#FFFBEB',
   },
   itemTitle: {
     fontSize: 16,

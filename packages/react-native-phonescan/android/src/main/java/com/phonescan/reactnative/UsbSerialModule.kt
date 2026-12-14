@@ -1,5 +1,6 @@
 package com.phonescan.reactnative
 
+import android.app.Activity
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -12,7 +13,9 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import com.facebook.react.bridge.ActivityEventListener
 import com.facebook.react.bridge.Arguments
+import com.facebook.react.bridge.LifecycleEventListener
 import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.ReactContextBaseJavaModule
@@ -39,7 +42,7 @@ import java.util.concurrent.atomic.AtomicReference
  * - Keep the scan hot path fast (one bridge event per barcode)
  */
 class UsbSerialModule(private val reactContext: ReactApplicationContext) :
-    ReactContextBaseJavaModule(reactContext) {
+    ReactContextBaseJavaModule(reactContext), ActivityEventListener, LifecycleEventListener {
 
   companion object {
     const val NAME = "UsbSerialModule"
@@ -56,6 +59,7 @@ class UsbSerialModule(private val reactContext: ReactApplicationContext) :
     private const val SCAN_SIGNAL = "[ scan ]"
     private const val WRITE_TIMEOUT_MS = 1000
     private const val PERMISSION_TIMEOUT_MS = 30_000L
+    private const val PERMISSION_RESUME_FALLBACK_MS = 1_200L
   }
 
   private val usbManager: UsbManager =
@@ -78,9 +82,13 @@ class UsbSerialModule(private val reactContext: ReactApplicationContext) :
   /** Device id for an in-flight connect (before connectedDeviceId is set). */
   private val connectingDeviceIdRef = AtomicReference<Int?>(null)
 
-  private var permissionPromise: Promise? = null
+  private val permissionLock = Any()
+  private val permissionPromises = mutableListOf<Promise>()
   private var permissionDeviceId: Int? = null
   private var permissionTimeoutRunnable: Runnable? = null
+  private var permissionDispatchFallbackRunnable: Runnable? = null
+  @Volatile private var pendingPermissionDispatchDeviceId: Int? = null
+  @Volatile private var isHostResumed: Boolean = reactContext.currentActivity != null
 
   private val lineBytes = ByteArray(LINE_BUFFER_CAPACITY)
   private var lineLength = 0
@@ -97,23 +105,9 @@ class UsbSerialModule(private val reactContext: ReactApplicationContext) :
 
         val device: UsbDevice? = readUsbDeviceExtra(intent)
         val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
-        val expectedId = permissionDeviceId
-        val promise = permissionPromise
-
-        cancelPermissionTimeout()
-
-        if (promise == null) {
-          return
-        }
-
+        val expectedId = synchronized(permissionLock) { permissionDeviceId }
         if (device != null && expectedId != null && device.deviceId == expectedId) {
-          permissionPromise = null
-          permissionDeviceId = null
-          try {
-            promise.resolve(granted)
-          } catch (error: Exception) {
-            Log.w(TAG, "Permission promise already settled", error)
-          }
+          settlePermission(granted)
         }
       }
     }
@@ -126,6 +120,9 @@ class UsbSerialModule(private val reactContext: ReactApplicationContext) :
         }
 
         val device = readUsbDeviceExtra(intent) ?: return
+        if (Ch55xBootloaderProgrammer.isBootloaderDevice(device)) {
+          return
+        }
         val deviceId = device.deviceId
         Log.i(TAG, "USB device detached: $deviceId")
 
@@ -142,7 +139,8 @@ class UsbSerialModule(private val reactContext: ReactApplicationContext) :
         }
 
         // Unblock a pending permission dialog if the device was unplugged.
-        if (permissionDeviceId != null && permissionDeviceId == deviceId) {
+        val expectedId = synchronized(permissionLock) { permissionDeviceId }
+        if (expectedId != null && expectedId == deviceId) {
           settlePermissionDetached()
         }
 
@@ -158,12 +156,17 @@ class UsbSerialModule(private val reactContext: ReactApplicationContext) :
           return
         }
         val device = readUsbDeviceExtra(intent) ?: return
+        if (Ch55xBootloaderProgrammer.isBootloaderDevice(device)) {
+          return
+        }
         Log.i(TAG, "USB device attached: ${device.deviceId}")
         emitDevicesChanged("attached", device.deviceId)
       }
     }
 
   init {
+    reactContext.addActivityEventListener(this)
+    reactContext.addLifecycleEventListener(this)
     registerReceivers()
   }
 
@@ -174,6 +177,8 @@ class UsbSerialModule(private val reactContext: ReactApplicationContext) :
       settlePermission(false)
       safeDisconnect(emitState = false, reason = "MODULE_INVALIDATE")
       unregisterReceivers()
+      reactContext.removeLifecycleEventListener(this)
+      reactContext.removeActivityEventListener(this)
     } catch (error: Exception) {
       Log.w(TAG, "invalidate cleanup failed", error)
     }
@@ -228,35 +233,58 @@ class UsbSerialModule(private val reactContext: ReactApplicationContext) :
         return
       }
 
-      if (permissionPromise != null) {
-        // Replace stale permission wait instead of hard-failing the UI.
-        settlePermission(false)
-      }
-
-      permissionPromise = promise
-      permissionDeviceId = deviceId
-
-      val flags =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-          PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
-        } else {
-          PendingIntent.FLAG_UPDATE_CURRENT
+      var stalePromises: List<Promise> = emptyList()
+      synchronized(permissionLock) {
+        if (permissionDeviceId == deviceId && permissionPromises.isNotEmpty()) {
+          permissionPromises.add(promise)
+          return
         }
+        if (permissionPromises.isNotEmpty()) {
+          stalePromises = permissionPromises.toList()
+          permissionPromises.clear()
+        }
+        permissionDeviceId = deviceId
+        permissionPromises.add(promise)
+      }
+      resolvePromises(stalePromises, false)
 
-      val intent = Intent(ACTION_USB_PERMISSION).setPackage(reactContext.packageName)
-      val pendingIntent = PendingIntent.getBroadcast(reactContext, deviceId, intent, flags)
       schedulePermissionTimeout()
-      usbManager.requestPermission(device, pendingIntent)
+      if (isHostResumed) {
+        dispatchPermissionPrompt(device)
+      } else {
+        // Activity may be paused by Android's USB_DEVICE_ATTACHED prompt; wait briefly for resume
+        // so we don't stack a second USB permission dialog on top of it.
+        pendingPermissionDispatchDeviceId = deviceId
+        schedulePermissionDispatchFallback(deviceId)
+      }
     } catch (error: Exception) {
       Log.e(TAG, "requestPermission failed", error)
-      cancelPermissionTimeout()
-      permissionPromise = null
-      permissionDeviceId = null
-      promise.reject(
-        "REQUEST_PERMISSION_FAILED",
-        error.message ?: "Failed to request USB permission",
-        error,
-      )
+      val failedPromises =
+        synchronized(permissionLock) {
+          cancelPermissionTimeout()
+          cancelPermissionDispatchFallback()
+          pendingPermissionDispatchDeviceId = null
+          permissionDeviceId = null
+          permissionPromises.toList().also { permissionPromises.clear() }
+        }
+      for (pending in failedPromises) {
+        try {
+          pending.reject(
+            "REQUEST_PERMISSION_FAILED",
+            error.message ?: "Failed to request USB permission",
+            error,
+          )
+        } catch (_: Exception) {
+          // Ignore already settled promise.
+        }
+      }
+      if (failedPromises.isEmpty()) {
+        promise.reject(
+          "REQUEST_PERMISSION_FAILED",
+          error.message ?: "Failed to request USB permission",
+          error,
+        )
+      }
     }
   }
 
@@ -670,6 +698,83 @@ class UsbSerialModule(private val reactContext: ReactApplicationContext) :
     }
   }
 
+  private fun dispatchPermissionPrompt(device: UsbDevice) {
+    cancelPermissionDispatchFallback()
+    pendingPermissionDispatchDeviceId = null
+    if (usbManager.hasPermission(device)) {
+      settlePermission(true)
+      return
+    }
+    val flags =
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+      } else {
+        PendingIntent.FLAG_UPDATE_CURRENT
+      }
+    val intent = Intent(ACTION_USB_PERMISSION).setPackage(reactContext.packageName)
+    val pendingIntent = PendingIntent.getBroadcast(reactContext, device.deviceId, intent, flags)
+    usbManager.requestPermission(device, pendingIntent)
+  }
+
+  private fun schedulePermissionDispatchFallback(deviceId: Int) {
+    cancelPermissionDispatchFallback()
+    val runnable = Runnable {
+      val expectedId = synchronized(permissionLock) { permissionDeviceId }
+      if (expectedId != deviceId || pendingPermissionDispatchDeviceId != deviceId) {
+        return@Runnable
+      }
+      val device = findDevice(deviceId)
+      if (device == null) {
+        settlePermissionDetached()
+      } else {
+        dispatchPermissionPrompt(device)
+      }
+    }
+    permissionDispatchFallbackRunnable = runnable
+    mainHandler.postDelayed(runnable, PERMISSION_RESUME_FALLBACK_MS)
+  }
+
+  private fun cancelPermissionDispatchFallback() {
+    permissionDispatchFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
+    permissionDispatchFallbackRunnable = null
+  }
+
+  override fun onActivityResult(
+    activity: Activity,
+    requestCode: Int,
+    resultCode: Int,
+    data: Intent?,
+  ) {
+    // No-op
+  }
+
+  override fun onNewIntent(intent: Intent) {
+    val device = readUsbDeviceExtra(intent) ?: return
+    val expectedId = synchronized(permissionLock) { permissionDeviceId } ?: return
+    if (device.deviceId == expectedId && usbManager.hasPermission(device)) {
+      settlePermission(true)
+    }
+  }
+
+  override fun onHostResume() {
+    isHostResumed = true
+    val expectedId = synchronized(permissionLock) { permissionDeviceId } ?: return
+    val device = findDevice(expectedId) ?: return
+    if (usbManager.hasPermission(device)) {
+      settlePermission(true)
+    } else if (pendingPermissionDispatchDeviceId == expectedId) {
+      dispatchPermissionPrompt(device)
+    }
+  }
+
+  override fun onHostPause() {
+    isHostResumed = false
+  }
+
+  override fun onHostDestroy() {
+    isHostResumed = false
+  }
+
   private fun schedulePermissionTimeout() {
     cancelPermissionTimeout()
     val runnable = Runnable {
@@ -685,12 +790,8 @@ class UsbSerialModule(private val reactContext: ReactApplicationContext) :
     permissionTimeoutRunnable = null
   }
 
-  private fun settlePermission(granted: Boolean) {
-    cancelPermissionTimeout()
-    val promise = permissionPromise
-    permissionPromise = null
-    permissionDeviceId = null
-    if (promise != null) {
+  private fun resolvePromises(promises: List<Promise>, granted: Boolean) {
+    for (promise in promises) {
       try {
         promise.resolve(granted)
       } catch (error: Exception) {
@@ -699,13 +800,29 @@ class UsbSerialModule(private val reactContext: ReactApplicationContext) :
     }
   }
 
+  private fun settlePermission(granted: Boolean) {
+    cancelPermissionTimeout()
+    cancelPermissionDispatchFallback()
+    pendingPermissionDispatchDeviceId = null
+    val promises =
+      synchronized(permissionLock) {
+        permissionDeviceId = null
+        permissionPromises.toList().also { permissionPromises.clear() }
+      }
+    resolvePromises(promises, granted)
+  }
+
   /** Reject a pending permission request when the device disappears mid-dialog. */
   private fun settlePermissionDetached() {
     cancelPermissionTimeout()
-    val promise = permissionPromise
-    permissionPromise = null
-    permissionDeviceId = null
-    if (promise != null) {
+    cancelPermissionDispatchFallback()
+    pendingPermissionDispatchDeviceId = null
+    val promises =
+      synchronized(permissionLock) {
+        permissionDeviceId = null
+        permissionPromises.toList().also { permissionPromises.clear() }
+      }
+    for (promise in promises) {
       try {
         promise.reject("DEVICE_DETACHED", "USB device was unplugged during permission request")
       } catch (error: Exception) {

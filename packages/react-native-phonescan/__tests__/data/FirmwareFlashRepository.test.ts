@@ -26,6 +26,7 @@ describe('FirmwareFlashRepository', () => {
         chipId: [1],
       })),
       onProgress: jest.fn(() => jest.fn()),
+      onDevicesChanged: jest.fn(() => jest.fn()),
       ...overrides,
     } as jest.Mocked<NativeFirmwareFlashDataSource>;
   }
@@ -74,5 +75,23 @@ describe('FirmwareFlashRepository', () => {
     expect(ds.requestBootloaderPermission).toHaveBeenCalledWith(1);
     expect(ds.flashFirmware).toHaveBeenCalledWith(1, 'QQ==');
     expect(ds.pickFirmwareFile).toHaveBeenCalled();
+  });
+
+  it('forwards bootloader device-change subscriptions', () => {
+    const unsubscribe = jest.fn();
+    const ds = createDs({
+      onDevicesChanged: jest.fn(listener => {
+        listener('attached', 42);
+        return unsubscribe;
+      }),
+    });
+
+    const repo = new FirmwareFlashRepository(ds);
+    const onDevicesChanged = jest.fn();
+    const stop = repo.onDevicesChanged(onDevicesChanged);
+
+    expect(onDevicesChanged).toHaveBeenCalledWith('attached', 42);
+    stop();
+    expect(unsubscribe).toHaveBeenCalled();
   });
 });

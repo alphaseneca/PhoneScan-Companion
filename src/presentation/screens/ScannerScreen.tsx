@@ -43,6 +43,7 @@ export function ScannerScreen() {
 
   const {
     devices,
+    bootloaderDevices = [],
     selectedDeviceId,
     baudRate,
     status,
@@ -60,6 +61,7 @@ export function ScannerScreen() {
     flashStatus,
     flashProgress,
     flashMessage,
+    flashNeedsReconnect,
     refreshDevices,
     selectDevice,
     setBaudRate,
@@ -139,6 +141,7 @@ export function ScannerScreen() {
 
               <DeviceList
                 devices={devices}
+                bootloaderDevices={bootloaderDevices}
                 selectedDeviceId={selectedDeviceId}
                 isRefreshing={isRefreshing}
                 autoConnect={autoConnect}
@@ -231,7 +234,10 @@ export function ScannerScreen() {
               </Pressable>
 
               <FirmwareUpdatePanel
-                disabled={flashBusy}
+                disabled={flashBusy || flashNeedsReconnect}
+                hasBootloaderDevice={
+                  bootloaderDevices.length > 0 && !isSerialConnected
+                }
                 firmwareFile={firmwareFile}
                 flashStatus={flashStatus}
                 flashProgress={flashProgress}

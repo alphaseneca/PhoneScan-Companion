@@ -1,4 +1,4 @@
-package com.barcodeusbreader
+package com.phonescancompanion
 
 import com.facebook.react.ReactActivity
 import com.facebook.react.ReactActivityDelegate

@@ -9,6 +9,7 @@ type FlashStatus = 'idle' | 'picking' | 'flashing' | 'success' | 'error';
 
 interface FirmwareUpdatePanelProps {
   disabled: boolean;
+  hasBootloaderDevice?: boolean;
   firmwareFile: FirmwareFilePayload | null;
   flashStatus: FlashStatus;
   flashProgress: FlashProgressPayload | null;
@@ -20,6 +21,7 @@ interface FirmwareUpdatePanelProps {
 
 export function FirmwareUpdatePanel({
   disabled,
+  hasBootloaderDevice = false,
   firmwareFile,
   flashStatus,
   flashProgress,
@@ -83,7 +85,11 @@ export function FirmwareUpdatePanel({
           {flashMessage}
         </Text>
       ) : (
-        <Text style={styles.hint}>Connect, then flash within ~5s of reboot.</Text>
+        <Text style={styles.hint}>
+          {hasBootloaderDevice
+            ? 'CH55x bootloader detected (4348:55E0) — tap Flash firmware.'
+            : 'Connect, then flash within ~5s of reboot.'}
+        </Text>
       )}
 
       <Pressable
@@ -96,7 +102,9 @@ export function FirmwareUpdatePanel({
         {flashStatus === 'flashing' ? (
           <ActivityIndicator color="#FFFFFF" />
         ) : (
-          <Text style={styles.flashButtonText}>Update firmware</Text>
+          <Text style={styles.flashButtonText}>
+            {hasBootloaderDevice ? 'Flash firmware' : 'Update firmware'}
+          </Text>
         )}
       </Pressable>
     </View>

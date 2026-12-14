@@ -39,4 +39,10 @@ export class FirmwareFlashRepository {
   onProgress(listener: (payload: FlashProgressPayload) => void): () => void {
     return this.dataSource.onProgress(listener);
   }
+
+  onDevicesChanged(
+    listener: (reason: 'attached' | 'detached', deviceId: number) => void,
+  ): () => void {
+    return this.dataSource.onDevicesChanged(listener);
+  }
 }

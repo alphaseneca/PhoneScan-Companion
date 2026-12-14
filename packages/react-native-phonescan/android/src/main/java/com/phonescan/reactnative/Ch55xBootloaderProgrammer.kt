@@ -98,8 +98,45 @@ class Ch55xBootloaderProgrammer(
       return device.vendorId == BOOTLOADER_VID && device.productId == BOOTLOADER_PID
     }
 
+    private data class VendorBulkInterface(
+      val usbInterface: UsbInterface,
+      val endpointIn: UsbEndpoint,
+      val endpointOut: UsbEndpoint,
+    )
+
     fun findBootloaderDevices(usbManager: UsbManager): List<UsbDevice> {
       return usbManager.deviceList.values.filter { isBootloaderDevice(it) }
+    }
+
+    fun hasVendorBulkInterface(device: UsbDevice): Boolean {
+      return findVendorBulkInterface(device) != null
+    }
+
+    private fun findVendorBulkInterface(device: UsbDevice): VendorBulkInterface? {
+      var chosen: VendorBulkInterface? = null
+      for (i in 0 until device.interfaceCount) {
+        val intf = device.getInterface(i)
+        if (intf.interfaceClass != UsbConstants.USB_CLASS_VENDOR_SPEC) {
+          continue
+        }
+        var inEp: UsbEndpoint? = null
+        var outEp: UsbEndpoint? = null
+        for (e in 0 until intf.endpointCount) {
+          val ep = intf.getEndpoint(e)
+          if (ep.type != UsbConstants.USB_ENDPOINT_XFER_BULK) {
+            continue
+          }
+          if (ep.direction == UsbConstants.USB_DIR_IN) {
+            inEp = ep
+          } else if (ep.direction == UsbConstants.USB_DIR_OUT) {
+            outEp = ep
+          }
+        }
+        if (inEp != null && outEp != null) {
+          chosen = VendorBulkInterface(intf, inEp, outEp)
+        }
+      }
+      return chosen
     }
 
     /**
@@ -120,50 +157,25 @@ class Ch55xBootloaderProgrammer(
         throw SecurityException("USB permission not granted for bootloader device")
       }
 
+      val endpoints =
+        findVendorBulkInterface(device)
+          ?: throw IllegalStateException("No vendor bulk interface found on CH55x bootloader")
+
       val connection =
         usbManager.openDevice(device)
           ?: throw IllegalStateException("Could not open CH55x bootloader USB device")
 
-      var chosenInterface: UsbInterface? = null
-      var endpointIn: UsbEndpoint? = null
-      var endpointOut: UsbEndpoint? = null
-
-      for (i in 0 until device.interfaceCount) {
-        val intf = device.getInterface(i)
-        if (intf.interfaceClass != UsbConstants.USB_CLASS_VENDOR_SPEC) {
-          continue
-        }
-        var inEp: UsbEndpoint? = null
-        var outEp: UsbEndpoint? = null
-        for (e in 0 until intf.endpointCount) {
-          val ep = intf.getEndpoint(e)
-          if (ep.type != UsbConstants.USB_ENDPOINT_XFER_BULK) {
-            continue
-          }
-          if (ep.direction == UsbConstants.USB_DIR_IN) {
-            inEp = ep
-          } else if (ep.direction == UsbConstants.USB_DIR_OUT) {
-            outEp = ep
-          }
-        }
-        if (inEp != null && outEp != null) {
-          chosenInterface = intf
-          endpointIn = inEp
-          endpointOut = outEp
-        }
-      }
-
-      if (chosenInterface == null || endpointIn == null || endpointOut == null) {
-        connection.close()
-        throw IllegalStateException("No vendor bulk interface found on CH55x bootloader")
-      }
-
-      if (!connection.claimInterface(chosenInterface, true)) {
+      if (!connection.claimInterface(endpoints.usbInterface, true)) {
         connection.close()
         throw IllegalStateException("Failed to claim CH55x bootloader interface")
       }
 
-      return Ch55xBootloaderProgrammer(connection, chosenInterface, endpointIn, endpointOut)
+      return Ch55xBootloaderProgrammer(
+        connection,
+        endpoints.usbInterface,
+        endpoints.endpointIn,
+        endpoints.endpointOut,
+      )
     }
   }
 
