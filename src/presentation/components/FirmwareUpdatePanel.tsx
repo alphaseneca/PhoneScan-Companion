@@ -1,4 +1,4 @@
-import {ActivityIndicator, Pressable, StyleSheet, Text, View} from 'react-native';
+import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-native';
 
 import type {
   FirmwareFilePayload,
@@ -9,6 +9,7 @@ type FlashStatus = 'idle' | 'picking' | 'flashing' | 'success' | 'error';
 
 interface FirmwareUpdatePanelProps {
   disabled: boolean;
+  isConnected?: boolean;
   hasBootloaderDevice?: boolean;
   firmwareFile: FirmwareFilePayload | null;
   flashStatus: FlashStatus;
@@ -21,6 +22,7 @@ interface FirmwareUpdatePanelProps {
 
 export function FirmwareUpdatePanel({
   disabled,
+  isConnected = false,
   hasBootloaderDevice = false,
   firmwareFile,
   flashStatus,
@@ -63,20 +65,25 @@ export function FirmwareUpdatePanel({
       </View>
 
       {firmwareFile ? (
-        <Text style={styles.fileMeta} numberOfLines={1}>
+        <Text
+          style={styles.fileMeta}
+          numberOfLines={1}
+          ellipsizeMode="middle">
           {firmwareFile.name} · {(firmwareFile.size / 1024).toFixed(1)} KB
         </Text>
       ) : null}
 
       {flashStatus === 'flashing' || flashStatus === 'success' ? (
         <View style={styles.progressTrack}>
-          <View style={[styles.progressFill, {flex: progressRatio}]} />
-          <View style={{flex: Math.max(0.001, 1 - progressRatio)}} />
+          <View style={[styles.progressFill, { flex: progressRatio }]} />
+          <View style={{ flex: Math.max(0.001, 1 - progressRatio) }} />
         </View>
       ) : null}
 
       {flashMessage ? (
         <Text
+          numberOfLines={flashStatus === 'error' ? 3 : 2}
+          ellipsizeMode="tail"
           style={[
             styles.message,
             flashStatus === 'error' && styles.messageError,
@@ -86,18 +93,33 @@ export function FirmwareUpdatePanel({
         </Text>
       ) : (
         <Text style={styles.hint}>
-          {hasBootloaderDevice
-            ? 'CH55x bootloader detected (4348:55E0) — tap Flash firmware.'
-            : 'Connect, then flash within ~5s of reboot.'}
+          {!isConnected && !hasBootloaderDevice
+            ? 'Connect PhoneScan or a CH55X device.'
+            : hasBootloaderDevice
+              ? firmwareFile
+                ? 'Ready to flash the CH55x device.'
+                : 'CH55x (4348:55E0) ready · Select a .bin / .hex file.'
+              : firmwareFile
+                ? 'Ready to update PhoneScan.'
+                : 'PhoneScan connected · Select a .bin / .hex file.'}
         </Text>
       )}
 
       <Pressable
-        disabled={disabled || busy || !firmwareFile}
+        disabled={
+          disabled ||
+          busy ||
+          !firmwareFile ||
+          (!isConnected && !hasBootloaderDevice)
+        }
         onPress={onFlash}
         style={[
           styles.flashButton,
-          (disabled || busy || !firmwareFile) && styles.disabled,
+          (disabled ||
+            busy ||
+            !firmwareFile ||
+            (!isConnected && !hasBootloaderDevice)) &&
+          styles.disabled,
         ]}>
         {flashStatus === 'flashing' ? (
           <ActivityIndicator color="#FFFFFF" />
@@ -163,11 +185,15 @@ const styles = StyleSheet.create({
   hint: {
     color: '#64748B',
     fontSize: 13,
+    lineHeight: 18,
+    flexShrink: 1,
   },
   message: {
     color: '#334155',
     fontSize: 13,
     fontWeight: '500',
+    lineHeight: 18,
+    flexShrink: 1,
   },
   messageError: {
     color: '#DC2626',

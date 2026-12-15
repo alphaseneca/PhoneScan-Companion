@@ -196,10 +196,7 @@ export function usePhoneScanScanner(
     updatePostFlashStage('ready');
     setFlashProgress(null);
     setFlashStatus('idle');
-    const currentFile = firmwareFileRef.current;
-    setFlashMessage(
-      currentFile ? `${currentFile.name} · ${currentFile.size} bytes` : null,
-    );
+    setFlashMessage(null);
   }, [updatePostFlashStage]);
 
   const markPostFlashUnplugged = useCallback(() => {
@@ -211,11 +208,8 @@ export function usePhoneScanScanner(
     updatePostFlashStage('awaiting_connect');
     setFlashProgress(null);
     setFlashStatus('idle');
-    const currentFile = firmwareFileRef.current;
     setFlashMessage(
-      currentFile
-        ? `${currentFile.name} · ${currentFile.size} bytes · Connect next scanner to flash`
-        : null,
+      firmwareFileRef.current ? 'Unplugged · Connect PhoneScan.' : null,
     );
   }, [updatePostFlashStage]);
 
@@ -597,10 +591,10 @@ export function usePhoneScanScanner(
         setFlashStatus('idle');
         setFlashMessage(
           postFlashStageRef.current === 'awaiting_unplug'
-            ? `${file.name} · ${file.size} bytes · Unplug device & plug next scanner`
+            ? 'Unplug PhoneScan first.'
             : postFlashStageRef.current === 'awaiting_connect'
-              ? `${file.name} · ${file.size} bytes · Connect next scanner to flash`
-              : `${file.name} · ${file.size} bytes`,
+              ? 'Connect PhoneScan.'
+              : null,
         );
       } else {
         setFlashStatus('idle');
@@ -629,13 +623,21 @@ export function usePhoneScanScanner(
     if (postFlashStageRef.current !== 'ready') {
       setFlashMessage(
         postFlashStageRef.current === 'awaiting_unplug'
-          ? 'Unplug the flashed device and connect the next scanner first'
-          : 'Connect a scanner before flashing again',
+          ? 'Unplug PhoneScan first.'
+          : 'Connect PhoneScan.',
       );
       return;
     }
 
     flashingRef.current = true;
+    if (
+      statusRef.current !== 'connected' &&
+      bootloaderDevicesRef.current.length === 0
+    ) {
+      flashingRef.current = false;
+      setFlashMessage('Connect PhoneScan or a CH55X device.');
+      return;
+    }
     setFlashStatus('flashing');
     setFlashProgress(null);
     setFlashMessage('Entering bootloader…');
@@ -661,7 +663,7 @@ export function usePhoneScanScanner(
       setFlashProgress(null);
       setFlashStatus('success');
       setFlashMessage(
-        `Flashed ${result.bytesWritten} bytes · BL ${result.bootloaderVersion} · Unplug device & plug next scanner`,
+        `Flashed ${(result.bytesWritten / 1024).toFixed(1)} KB (BL ${result.bootloaderVersion}) · Unplug device.`,
       );
       setStatus('idle');
       setDeviceStatus(null);

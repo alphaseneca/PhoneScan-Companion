@@ -77,6 +77,9 @@ export function ScannerScreen() {
 
   const isSerialConnected = status === 'connected';
   const isConnecting = status === 'connecting';
+  const hasBootloaderDevice =
+    bootloaderDevices.length > 0 && !isSerialConnected;
+  const hasTargetDevice = isSerialConnected || hasBootloaderDevice;
   const flashBusy = flashStatus === 'flashing' || flashStatus === 'picking';
   const showActivity = page === 'activity';
 
@@ -234,10 +237,9 @@ export function ScannerScreen() {
               </Pressable>
 
               <FirmwareUpdatePanel
-                disabled={flashBusy || flashNeedsReconnect}
-                hasBootloaderDevice={
-                  bootloaderDevices.length > 0 && !isSerialConnected
-                }
+                disabled={flashBusy || flashNeedsReconnect || !hasTargetDevice}
+                isConnected={isSerialConnected}
+                hasBootloaderDevice={hasBootloaderDevice}
                 firmwareFile={firmwareFile}
                 flashStatus={flashStatus}
                 flashProgress={flashProgress}

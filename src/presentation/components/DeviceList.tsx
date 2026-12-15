@@ -91,7 +91,7 @@ export function DeviceList({
               <Text style={styles.itemTitle}>CH55x Bootloader (ISP)</Text>
               <Text style={styles.itemMeta}>
                 {bl.vendorId.toString(16).toUpperCase()}:
-                {bl.productId.toString(16).toUpperCase()} · Blank / ISP mode — ready to flash
+                {bl.productId.toString(16).toUpperCase()} · ISP mode · Ready to flash
               </Text>
             </View>
           ))}

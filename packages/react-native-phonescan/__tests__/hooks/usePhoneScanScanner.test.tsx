@@ -1,9 +1,9 @@
 import React from 'react';
 import ReactTestRenderer from 'react-test-renderer';
 
-import type {PhoneScanClient} from '../../src/createPhoneScanClient';
-import type {BootloaderDeviceInfo} from '../../src/domain/entities/FirmwareTypes';
-import type {UsbDeviceInfo} from '../../src/domain/entities/UsbSerialTypes';
+import type { PhoneScanClient } from '../../src/createPhoneScanClient';
+import type { BootloaderDeviceInfo } from '../../src/domain/entities/FirmwareTypes';
+import type { UsbDeviceInfo } from '../../src/domain/entities/UsbSerialTypes';
 import {
   usePhoneScanScanner,
   type UsePhoneScanScannerActions,
@@ -83,10 +83,10 @@ function createMockClient(
     platform: 'android',
     usbSerialRepository,
     firmwareFlashRepository,
-    listUsbDevices: {execute: usbSerialRepository.listDevices} as never,
-    connectScanner: {execute: jest.fn(async () => undefined)} as never,
-    disconnectScanner: {execute: jest.fn(async () => undefined)} as never,
-    sendPhoneScanCommand: {execute: jest.fn(async () => undefined)} as never,
+    listUsbDevices: { execute: usbSerialRepository.listDevices } as never,
+    connectScanner: { execute: jest.fn(async () => undefined) } as never,
+    disconnectScanner: { execute: jest.fn(async () => undefined) } as never,
+    sendPhoneScanCommand: { execute: jest.fn(async () => undefined) } as never,
     pickFirmwareFile: {
       execute: firmwareFlashRepository.pickFirmwareFile,
     } as never,
@@ -167,7 +167,7 @@ describe('usePhoneScanScanner firmware persistence & unplug/replug gate', () => 
       setDevices,
       emitDevicesChanged,
     } = createMockClient([makeDevice(7)]);
-    const mounted = await mountHook(client, {autoConnect: true});
+    const mounted = await mountHook(client, { autoConnect: true });
 
     expect(mounted.getCurrent().status).toBe('connected');
     expect(client.connectScanner.execute).toHaveBeenCalledTimes(1);
@@ -213,7 +213,7 @@ describe('usePhoneScanScanner firmware persistence & unplug/replug gate', () => 
       emitDevicesChanged('detached', 8);
     });
     expect(mounted.getCurrent().flashNeedsReconnect).toBe(true);
-    expect(mounted.getCurrent().flashMessage).toContain('Connect next scanner');
+    expect(mounted.getCurrent().flashMessage).toContain('Connect PhoneScan');
 
     // Plug in next scanner (device 9) -> auto-connects after 500ms settle and unlocks.
     setDevices([makeDevice(9)]);
@@ -226,9 +226,7 @@ describe('usePhoneScanScanner firmware persistence & unplug/replug gate', () => 
     expect(mounted.getCurrent().flashNeedsReconnect).toBe(false);
     expect(mounted.getCurrent().flashStatus).toBe('idle');
     expect(mounted.getCurrent().firmwareFile).toEqual(firmwareFile);
-    expect(mounted.getCurrent().flashMessage).toBe(
-      `${firmwareFile.name} · ${firmwareFile.size} bytes`,
-    );
+    expect(mounted.getCurrent().flashMessage).toBeNull();
 
     await mounted.unmount();
   });
@@ -244,6 +242,7 @@ describe('usePhoneScanScanner firmware persistence & unplug/replug gate', () => 
     const mounted = await mountHook(client);
 
     await ReactTestRenderer.act(async () => {
+      await mounted.getCurrent().connect();
       await mounted.getCurrent().pickFirmware();
     });
 
@@ -276,7 +275,7 @@ describe('usePhoneScanScanner firmware persistence & unplug/replug gate', () => 
   });
 
   it('keeps flashNeedsReconnect locked if another file is picked or cleared before unplug + connect', async () => {
-    const {client, setDevices, emitDevicesChanged} = createMockClient([
+    const { client, setDevices, emitDevicesChanged } = createMockClient([
       makeDevice(7),
     ]);
     const secondFile = {
@@ -288,6 +287,7 @@ describe('usePhoneScanScanner firmware persistence & unplug/replug gate', () => 
     const mounted = await mountHook(client);
 
     await ReactTestRenderer.act(async () => {
+      await mounted.getCurrent().connect();
       await mounted.getCurrent().pickFirmware();
     });
 
@@ -304,12 +304,13 @@ describe('usePhoneScanScanner firmware persistence & unplug/replug gate', () => 
       secondFile,
     );
     await ReactTestRenderer.act(async () => {
+      await mounted.getCurrent().connect();
       await mounted.getCurrent().pickFirmware();
     });
 
     expect(mounted.getCurrent().firmwareFile).toEqual(secondFile);
     expect(mounted.getCurrent().flashNeedsReconnect).toBe(true);
-    expect(mounted.getCurrent().flashMessage).toContain('Unplug device');
+    expect(mounted.getCurrent().flashMessage).toContain('Unplug PhoneScan');
 
     // Calling flashFirmware directly while locked does not invoke flash.
     await ReactTestRenderer.act(async () => {
@@ -342,7 +343,7 @@ describe('usePhoneScanScanner firmware persistence & unplug/replug gate', () => 
   });
 
   it('keeps firmwareFile and does not lock on failed flash so user can retry', async () => {
-    const {client, firmwareFile, setDevices, emitDevicesChanged} =
+    const { client, firmwareFile, setDevices, emitDevicesChanged } =
       createMockClient([makeDevice(7)]);
     (client.flashFirmware.execute as jest.Mock).mockRejectedValueOnce(
       new Error('Bootloader timeout'),
@@ -350,6 +351,7 @@ describe('usePhoneScanScanner firmware persistence & unplug/replug gate', () => 
     const mounted = await mountHook(client);
 
     await ReactTestRenderer.act(async () => {
+      await mounted.getCurrent().connect();
       await mounted.getCurrent().pickFirmware();
     });
 
@@ -381,13 +383,13 @@ describe('usePhoneScanScanner firmware persistence & unplug/replug gate', () => 
     await ReactTestRenderer.act(async () => {
       emitDevicesChanged('detached', 8);
     });
-    expect(mounted.getCurrent().flashMessage).toContain('Connect next scanner');
+    expect(mounted.getCurrent().flashMessage).toContain('Connect PhoneScan');
 
     await mounted.unmount();
   });
 
   it('does not retry connect when USB permission is denied', async () => {
-    const {client} = createMockClient([makeDevice(7)]);
+    const { client } = createMockClient([makeDevice(7)]);
     (client.connectScanner.execute as jest.Mock).mockRejectedValue(
       new Error('USB permission denied'),
     );
@@ -458,6 +460,26 @@ describe('usePhoneScanScanner firmware persistence & unplug/replug gate', () => 
     ]);
     expect(mounted.getCurrent().flashNeedsReconnect).toBe(false);
     expect(mounted.getCurrent().flashStatus).toBe('idle');
+
+    await mounted.unmount();
+  });
+
+  it('blocks flashFirmware when neither PhoneScan nor CH55x bootloader is connected', async () => {
+    const { client } = createMockClient([], []);
+    const mounted = await mountHook(client);
+
+    await ReactTestRenderer.act(async () => {
+      await mounted.getCurrent().pickFirmware();
+    });
+
+    await ReactTestRenderer.act(async () => {
+      await mounted.getCurrent().flashFirmware();
+    });
+
+    expect(client.flashFirmware.execute).not.toHaveBeenCalled();
+    expect(mounted.getCurrent().flashMessage).toBe(
+      'Connect PhoneScan or a CH55X device.',
+    );
 
     await mounted.unmount();
   });
